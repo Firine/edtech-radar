@@ -1,6 +1,11 @@
 function collectTelegramPosts() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sourceSheet = ss.getSheetByName('Рынок');
+  const sourceSheet = ss.getSheetByName('Telegram');
+  if (!sourceSheet) {
+    Logger.log('Не найден лист источников: Telegram');
+    return;
+  }
+
   const targetSheetName = 'Лента ТГ';
   let targetSheet = ss.getSheetByName(targetSheetName);
 
@@ -11,14 +16,23 @@ function collectTelegramPosts() {
 
   // Читаем существующие ссылки, чтобы не добавлять дубли
   const existingData = targetSheet.getDataRange().getValues();
-  const existingUrls = new Set(existingData.slice(1).map(row => String(row[2]).trim()));
+  const existingUrls = new Set(
+    existingData.slice(1).map(row => String(row[2] || '').trim()).filter(Boolean)
+  );
 
-  // Забираем каналы с листа «Рынок» (колонка A — название, колонка C — ссылка)
+  // Определяем индексы колонок по заголовкам (с fallback на A и C)
+  const sourceHeaders = sourceSheet.getRange(1, 1, 1, sourceSheet.getLastColumn()).getValues()[0];
+  const nameColIdx = Math.max(0, sourceHeaders.findIndex(h => String(h).toLowerCase().includes('название')));
+  const urlColIdx = (() => {
+    const idx = sourceHeaders.findIndex(h => String(h).toLowerCase().includes('ссылк'));
+    return idx >= 0 ? idx : 2;
+  })();
+
   const sources = sourceSheet.getDataRange().getValues();
   const channels = [];
   for (let i = 1; i < sources.length; i++) {
-    const name = String(sources[i][0] || '').trim();
-    const url = String(sources[i][2] || '').trim();
+    const name = String(sources[i][nameColIdx] || '').trim();
+    const url = String(sources[i][urlColIdx] || '').trim();
     const match = url.match(/t\.me\/([a-zA-Z0-9_]+)/);
     if (match && !match[1].toLowerCase().endsWith('bot')) {
       channels.push({ name: name || match[1], handle: match[1] });
@@ -39,7 +53,6 @@ function collectTelegramPosts() {
       if (response.getResponseCode() !== 200) continue;
 
       const html = response.getContentText();
-      // Разбиваем HTML на блоки сообщений
       const messageBlocks = html.split('tgme_widget_message_wrap').slice(1);
 
       for (const block of messageBlocks) {
@@ -50,7 +63,7 @@ function collectTelegramPosts() {
         if (!postMatch || !timeMatch) continue;
 
         const postDate = new Date(timeMatch[1]);
-        if (postDate < weekAgo) continue;
+        if (isNaN(postDate.getTime()) || postDate < weekAgo) continue;
 
         const postUrl = 'https://t.me/' + postMatch[1];
         if (existingUrls.has(postUrl)) continue;
@@ -60,16 +73,16 @@ function collectTelegramPosts() {
           text = textMatch[1]
             .replace(/<br\s*\/?>/gi, '\n')
             .replace(/<[^>]+>/g, '')
-            .replace(/&nbsp;/g, ' ')
-            .replace(/&quot;/g, '"')
-            .replace(/&amp;/g, '&')
-            .replace(/&lt;/g, '<')
-            .replace(/&gt;/g, '>')
+            .replace(/\u00a0/g, ' ')
+            .replace(/"/g, '"')
+            .replace(/&/g, '&')
+            .replace(/</g, '<')
+            .replace(/>/g, '>')
             .replace(/\s+/g, ' ')
             .trim();
         }
 
-        if (!text) continue; // пропускаем пустые медиа без текста
+        if (!text) continue;
 
         newRows.push([
           Utilities.formatDate(postDate, 'Europe/Moscow', 'yyyy-MM-dd HH:mm'),
@@ -81,7 +94,7 @@ function collectTelegramPosts() {
         existingUrls.add(postUrl);
       }
 
-      Utilities.sleep(300); // небольшая пауза между запросами
+      Utilities.sleep(300);
     } catch (e) {
       Logger.log('Ошибка для канала ' + ch.handle + ': ' + e.message);
     }
@@ -99,7 +112,7 @@ function collectTelegramPosts() {
     const header = allRows[0];
     const keptRows = allRows.slice(1).filter(row => {
       const rowDate = new Date(row[0]);
-      return !isNaN(rowDate) && rowDate >= cutoffDate;
+      return isNaN(rowDate.getTime()) || rowDate >= cutoffDate;
     });
     if (keptRows.length < allRows.length - 1) {
       targetSheet.clearContents();
