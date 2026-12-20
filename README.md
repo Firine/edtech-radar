@@ -1,1 +1,1 @@
-Сборщик Telegram-каналов хранится в Google Apps Script таблицы [«Radar — Источники»](https://docs.google.com/spreadsheets/d/1qWZpgkeqmSHY_7KzCwfFGYX87q4xpGVf-1ZC6VFwGzE/edit?gid=358333223#gid=358333223), бэкап кода — `scripts/tg_parser.gs`.
+Сборщики Telegram-каналов и VK-каналов хранятся в Google Apps Script таблицы [«Radar — Источники»](https://docs.google.com/spreadsheets/d/1qWZpgkeqmSHY_7KzCwfFGYX87q4xpGVf-1ZC6VFwGzE/edit?gid=358333223#gid=358333223), бэкапы кода — `scripts/tg_parser.gs` и `scripts/vk_parser.gs`
