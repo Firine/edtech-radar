@@ -1,1 +1,11 @@
-Сборщики Telegram-каналов и VK-каналов хранятся в Google Apps Script таблицы [«Radar — Источники»](https://docs.google.com/spreadsheets/d/1qWZpgkeqmSHY_7KzCwfFGYX87q4xpGVf-1ZC6VFwGzE/edit?gid=358333223#gid=358333223), бэкапы кода — `scripts/tg_parser.gs` и `scripts/vk_parser.gs`
+# EdTech Radar
+
+Дашборд мониторинга EdTech-рынка: тренды, кейсы, события и сигналы по блокам **«РФ»**, **«Зарубежные рынки»** и **«Глобальные бенчмарки»**[cite: 1].
+
+## Сбор данных
+Сборщики Telegram-каналов, VK-сообществ и сайтов работают на Google Apps Script внутри таблицы «Radar — Источники» и складывают свежие материалы на отдельные листы (`Лента ТГ`, `Лента VK`, `Лента Сайтов`):
+* `scripts/tg_parser.gs` — парсинг открытых Telegram-каналов
+* `scripts/vk_parser.gs` — сбор постов через VK API (`VK_SERVICE_TOKEN` хранится в Свойствах скрипта, в репозиторий не попадает)[cite: 3]
+* `scripts/sites_parser.gs` — автосбор с сайтов (RSS/Atom → HTML-парсинг → fallback через Google News RSS)
+
+Во всех скриптах настроены ежедневный запуск по триггеру, защита от дублей по URL и автоочистка архива старше 90 дней.
