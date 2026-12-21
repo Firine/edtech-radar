@@ -765,6 +765,12 @@
         return true;
       });
 
+      filtered.sort((a, b) => {
+        const dateA = String(a["Дата"] || "");
+        const dateB = String(b["Дата"] || "");
+        return dateB.localeCompare(dateA);
+      });
+
       document.getElementById("kpiTotal").textContent = filtered.length;
       document.getElementById("kpiCompanies").textContent = filtered.filter(d => matchesTypeFilter(d["Тип"], "Компания")).length;
       document.getElementById("kpiTrends").textContent = filtered.filter(d => matchesTypeFilter(d["Тип"], "Тренд")).length;
