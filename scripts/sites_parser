@@ -1,0 +1,308 @@
+function collectSiteNews() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sourceSheet = ss.getSheetByName('Сайты');
+  if (!sourceSheet) {
+    Logger.log('Не найден лист "Сайты"');
+    return;
+  }
+
+  const targetSheetName = 'Лента Сайтов';
+  let targetSheet = ss.getSheetByName(targetSheetName);
+  if (!targetSheet) {
+    targetSheet = ss.insertSheet(targetSheetName);
+    targetSheet.appendRow(['Дата публикации', 'Источник', 'Заголовок', 'Ссылка', 'Текст / Анонс', 'Метод', 'Собрано']);
+  }
+
+  // Читаем уже собранные ссылки для защиты от дублей
+  const existingData = targetSheet.getDataRange().getValues();
+  const existingUrls = new Set(existingData.slice(1).map(row => String(row[3]).trim()));
+
+  const sources = sourceSheet.getDataRange().getValues();
+  const now = new Date();
+  const cutoffMs = 7 * 24 * 60 * 60 * 1000; // за последние 7 дней
+  const weekAgo = new Date(now.getTime() - cutoffMs);
+  const newRows = [];
+  const failedSites = [];
+
+  for (let i = 1; i < sources.length; i++) {
+    const format = String(sources[i][0] || '').trim().toUpperCase(); // Колонка A
+    const name = String(sources[i][1] || '').trim() || String(sources[i][2] || '').trim(); // B или C
+    const url = String(sources[i][3] || '').trim(); // Колонка D
+
+    if (!url || !/^https?:\/\//i.test(url)) continue;
+    if (format.includes('РУЧН') || format.includes('ПОИСК')) continue;
+
+    let items = [];
+    let methodUsed = '';
+
+    try {
+      // 1. Пробуем RSS/Atom напрямую или через автопоиск фида
+      if (format === '' || format.includes('RSS') || format.includes('ATOM')) {
+        try {
+          items = tryFetchRss(url, weekAgo);
+          if (items.length > 0) methodUsed = 'RSS';
+        } catch (errRss) {
+          // Игнорируем ошибку SSL/таймаут — пойдём дальше в HTML и Google News RSS
+        }
+      }
+
+      // 2. Расширенный HTML-парсинг
+      if (items.length === 0) {
+        try {
+          items = tryFetchHtmlArticles(url);
+          if (items.length > 0) methodUsed = 'HTML';
+        } catch (errHtml) {
+          // Пойдём в Google News RSS
+        }
+      }
+
+      // 3. Автоматический fallback через Google News RSS (спасает от JS, Cloudflare и ошибок SSL)
+      if (items.length === 0) {
+        try {
+          items = tryFetchGoogleNewsRss(url, name, weekAgo);
+          if (items.length > 0) methodUsed = 'GNews-RSS';
+        } catch (errGn) {}
+      }
+
+      if (items.length === 0) {
+        failedSites.push(name + ' (' + url + ') — нет свежих материалов / защита');
+        continue;
+      }
+
+      for (const item of items) {
+        if (!item.url || existingUrls.has(item.url)) continue;
+
+        newRows.push([
+          item.date ? Utilities.formatDate(item.date, 'Europe/Moscow', 'yyyy-MM-dd HH:mm') : Utilities.formatDate(now, 'Europe/Moscow', 'yyyy-MM-dd'),
+          name || extractDomain(url),
+          item.title.slice(0, 250),
+          item.url,
+          (item.summary || '').slice(0, 1000),
+          methodUsed,
+          Utilities.formatDate(now, 'Europe/Moscow', 'yyyy-MM-dd')
+        ]);
+        existingUrls.add(item.url);
+      }
+
+      Utilities.sleep(350);
+    } catch (e) {
+      failedSites.push(name + ' (' + url + '): ' + e.message);
+    }
+  }
+
+  if (newRows.length > 0) {
+    targetSheet.getRange(targetSheet.getLastRow() + 1, 1, newRows.length, 7).setValues(newRows);
+  }
+
+  // Автоочистка записей старше 90 дней
+  const archiveCutoff = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000);
+  const allRows = targetSheet.getDataRange().getValues();
+  if (allRows.length > 1) {
+    const header = allRows[0];
+    const keptRows = allRows.slice(1).filter(row => {
+      const d = new Date(row[0]);
+      return isNaN(d.getTime()) || d >= archiveCutoff;
+    });
+    if (keptRows.length < allRows.length - 1) {
+      targetSheet.clearContents();
+      targetSheet.getRange(1, 1, 1, header.length).setValues([header]);
+      if (keptRows.length > 0) {
+        targetSheet.getRange(2, 1, keptRows.length, header.length).setValues(keptRows);
+      }
+      Logger.log('Удалено устаревших записей (>90 дней): ' + (allRows.length - 1 - keptRows.length));
+    }
+  }
+
+  Logger.log('Добавлено новых материалов с сайтов: ' + newRows.length);
+  if (failedSites.length > 0) {
+    Logger.log('Сайты без новых материалов (' + failedSites.length + '):\n' + failedSites.join('\n'));
+  }
+}
+
+function getFetchOptions() {
+  return {
+    muteHttpExceptions: true,
+    followRedirects: true,
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7'
+    }
+  };
+}
+
+function tryFetchRss(pageUrl, weekAgo) {
+  const fetchOpts = getFetchOptions();
+  let res = UrlFetchApp.fetch(pageUrl, fetchOpts);
+  let body = res.getContentText();
+  if (res.getResponseCode() === 200 && isXmlFeed(body)) {
+    return parseFeedXml(body, pageUrl, weekAgo);
+  }
+
+  if (res.getResponseCode() === 200 && body) {
+    const altMatch = body.match(/<link[^>]+type=["']application\/(rss|atom)\+xml["'][^>]+href=["']([^"']+)["']/i);
+    if (altMatch && altMatch[2]) {
+      const feedUrl = resolveUrl(pageUrl, altMatch[2]);
+      const feedRes = UrlFetchApp.fetch(feedUrl, fetchOpts);
+      if (feedRes.getResponseCode() === 200 && isXmlFeed(feedRes.getContentText())) {
+        return parseFeedXml(feedRes.getContentText(), pageUrl, weekAgo);
+      }
+    }
+  }
+
+  const origin = pageUrl.match(/^(https?:\/\/[^\/]+)/i);
+  if (origin) {
+    const guesses = ['/feed/', '/rss/', '/rss.xml', '/feed.xml', '/atom.xml'];
+    for (const path of guesses) {
+      try {
+        const guessRes = UrlFetchApp.fetch(origin[1] + path, fetchOpts);
+        if (guessRes.getResponseCode() === 200 && isXmlFeed(guessRes.getContentText())) {
+          return parseFeedXml(guessRes.getContentText(), pageUrl, weekAgo);
+        }
+      } catch (err) {}
+    }
+  }
+
+  return [];
+}
+
+function tryFetchGoogleNewsRss(pageUrl, name, weekAgo) {
+  const domain = extractDomain(pageUrl);
+  if (!domain) return [];
+
+  // Определяем язык по домену или названию
+  const isRu = /\.ru$|\.kz$|\.am$|\.by$|[а-яё]/i.test(domain + ' ' + name);
+  const query = encodeURIComponent('site:' + domain + ' when:7d');
+  const gnewsUrl = isRu
+    ? 'https://news.google.com/rss/search?q=' + query + '&hl=ru&gl=RU&ceid=RU:ru'
+    : 'https://news.google.com/rss/search?q=' + query + '&hl=en-US&gl=US&ceid=US:en';
+
+  const res = UrlFetchApp.fetch(gnewsUrl, getFetchOptions());
+  if (res.getResponseCode() !== 200) return [];
+  const xml = res.getContentText();
+  if (!isXmlFeed(xml)) return [];
+  return parseFeedXml(xml, pageUrl, weekAgo);
+}
+
+function isXmlFeed(text) {
+  if (!text) return false;
+  return /<rss[\s>]|<feed[\s>]|<channel[\s>]/i.test(text.slice(0, 1500));
+}
+
+function parseFeedXml(xmlText, baseUrl, weekAgo) {
+  const results = [];
+  const doc = XmlService.parse(xmlText);
+  const root = doc.getRootElement();
+  const ns = root.getNamespace();
+
+  // RSS 2.0
+  const channel = root.getChild('channel', ns) || root.getChild('channel');
+  if (channel) {
+    const items = channel.getChildren('item', ns).length ? channel.getChildren('item', ns) : channel.getChildren('item');
+    for (const item of items.slice(0, 15)) {
+      const title = getChildText(item, 'title', ns);
+      const link = resolveUrl(baseUrl, getChildText(item, 'link', ns));
+      const pubDateStr = getChildText(item, 'pubDate', ns) || getChildText(item, 'date', ns);
+      const desc = stripHtml(getChildText(item, 'description', ns) || getChildText(item, 'content', ns));
+      const date = pubDateStr ? new Date(pubDateStr) : null;
+
+      if (date && !isNaN(date.getTime()) && date < weekAgo) continue;
+      if (title && link) {
+        results.push({ title, url: link, date, summary: desc });
+      }
+    }
+    return results;
+  }
+
+  // Atom
+  const entries = root.getChildren('entry', ns);
+  for (const entry of entries.slice(0, 15)) {
+    const title = getChildText(entry, 'title', ns);
+    let link = '';
+    const linkEl = entry.getChild('link', ns);
+    if (linkEl) {
+      link = resolveUrl(baseUrl, linkEl.getAttribute('href') ? linkEl.getAttribute('href').getValue() : linkEl.getText());
+    }
+    const dateStr = getChildText(entry, 'updated', ns) || getChildText(entry, 'published', ns);
+    const summary = stripHtml(getChildText(entry, 'summary', ns) || getChildText(entry, 'content', ns));
+    const date = dateStr ? new Date(dateStr) : null;
+
+    if (date && !isNaN(date.getTime()) && date < weekAgo) continue;
+    if (title && link) {
+      results.push({ title, url: link, date, summary });
+    }
+  }
+
+  return results;
+}
+
+function tryFetchHtmlArticles(pageUrl) {
+  const res = UrlFetchApp.fetch(pageUrl, getFetchOptions());
+  if (res.getResponseCode() !== 200) return [];
+
+  const html = res.getContentText();
+  const results = [];
+  const seen = new Set();
+
+  // Паттерн 1: <h1>/<h2>/<h3>/<article> ... <a href="...">Заголовок</a>
+  const r1 = /<(?:h1|h2|h3|article)[^>]*>[\s\S]{0,600}?<a[^>]+href=["']([^"'#]+)["'][^>]*>([\s\S]{10,300}?)<\/a>/gi;
+  // Паттерн 2: <a href="..."> ... <h2>/<h3>Заголовок</h2> ... </a>
+  const r2 = /<a[^>]+href=["']([^"'#]+)["'][^>]*>[\s\S]{0,400}?<(?:h2|h3|h4)[^>]*>([\s\S]{10,300}?)<\/(?:h2|h3|h4)>/gi;
+  // Паттерн 3: ссылки с типовыми путями новостей/блогов
+  const r3 = /<a[^>]+href=["']([^"'#]*\/(?:news|blog|media|article|articles|publication|publications|report|insights|post)\/[^"'#]+)["'][^>]*>([\s\S]{15,250}?)<\/a>/gi;
+
+  for (const regex of [r1, r2, r3]) {
+    let match;
+    while ((match = regex.exec(html)) !== null && results.length < 15) {
+      const rawHref = match[1].trim();
+      const rawTitle = stripHtml(match[2]).trim();
+
+      if (!rawTitle || rawTitle.length < 18 || rawTitle.length > 220) continue;
+      if (/^(login|sign in|subscribe|cookie|privacy|contact|about|menu|read more|see all|all news|подробнее|войти|все новости|читать далее)/i.test(rawTitle)) continue;
+
+      const fullUrl = resolveUrl(pageUrl, rawHref);
+      if (!fullUrl || fullUrl === pageUrl || seen.has(fullUrl)) continue;
+      if (/\.(jpg|jpeg|png|gif|svg|pdf|css|js|ico|webp)$/i.test(fullUrl)) continue;
+
+      seen.add(fullUrl);
+      results.push({ title: rawTitle, url: fullUrl, date: null, summary: '' });
+    }
+    if (results.length >= 5) break;
+  }
+
+  return results;
+}
+
+function getChildText(el, tag, ns) {
+  const child = el.getChild(tag, ns) || el.getChild(tag);
+  return child ? String(child.getText() || '').trim() : '';
+}
+
+function stripHtml(str) {
+  return String(str || '')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/ /g, ' ')
+    .replace(/"/g, '"')
+    .replace(/&/g, '&')
+    .replace(/</g, '<')
+    .replace(/>/g, '>')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function resolveUrl(baseUrl, relative) {
+  if (!relative) return '';
+  if (/^https?:\/\//i.test(relative)) return relative;
+  const originMatch = baseUrl.match(/^(https?:\/\/[^\/]+)/i);
+  if (!originMatch) return relative;
+  if (relative.startsWith('/')) return originMatch[1] + relative;
+  const dir = baseUrl.replace(/\/[^\/]*$/, '/');
+  return dir + relative;
+}
+
+function extractDomain(url) {
+  const m = url.match(/^https?:\/\/(?:www\.)?([^\/]+)/i);
+  return m ? m[1] : url;
+}
